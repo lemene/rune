@@ -2,7 +2,7 @@
 //
 // Subcommands (the first argument; numeric aliases 1-4 are still accepted):
 //   rune gen-x   -i reads.fq -t kmers.tsv -k 19 [-o X.tsv] [options...]      generate features X
-//   rune gen-y   -b aln.sam|aln.bam -x X.tsv -r ref.fna -k 19 [-o Y.tsv]     generate labels Y (SAM text or BAM; BAM needs samtools in PATH)
+//   rune gen-y   -b aln.sam|aln.bam -x X.tsv -r ref.fna -k 19 [-o Y.tsv]     generate labels Y (SAM text or BAM)
 //   rune train   -x X.tsv -y Y.tsv -m model.txt [options...]                 train random forest
 //   rune predict -m model.txt -x X.tsv [-r reads.fq | -b NB] [-o prefix]     predict from X file
 //   rune predict -m model.txt -i reads.fq -t kmers.tsv -k 19 [-o prefix]     predict from raw reads
@@ -17,7 +17,9 @@
 //   * trees built in parallel across threads; model text compatible with scripts/export_rf.py
 //
 // Build: g++ -O3 -std=c++17 -pthread src/rune.cpp -o rune
-// Deps: none (gz via gzip pipe, SAM/BAM via samtools view pipe)
+//        add -DRUNE_HAVE_ZLIB -lz for native BAM decoding (recommended);
+//        without it, BAM falls back to a `samtools view` pipe.
+// Deps: none mandatory (gz via gzip pipe; zlib optional for native BAM)
 
 #include <cstdio>
 #include <cstdint>

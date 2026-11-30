@@ -32,11 +32,14 @@ rune/
 ## Build
 
 ```bash
-g++ -O3 -std=c++17 -pthread src/rune.cpp -o rune    # or: make
+g++ -O3 -std=c++17 -pthread -DRUNE_HAVE_ZLIB src/rune.cpp -o rune -lz    # or: make (auto-detects zlib)
 ```
 
-No third-party dependencies: gzipped inputs go through a `gzip` pipe, BAM
-through a `samtools view` pipe.
+Still no mandatory third-party dependency: gzipped inputs go through a
+`gzip` pipe. **zlib is optional but recommended** — with it, BAM is decoded
+natively (BGZF inflate + binary record parsing, `src/bam.hpp`); without it,
+BAM falls back to a `samtools view` pipe. The Makefile probes zlib
+automatically on POSIX (`ZLIB=1` / `ZLIB=0` to override).
 
 ## Pipeline
 
@@ -82,7 +85,8 @@ python scripts/build_feature_X.py -i reads.fastq -k rd_k19.tsv --kmer_len 19 > X
 
 ```bash
 rune gen-y -b rd_2_ref.sorted.bam -x X.block -r ref.fna -k 19 -o Y.block
-#   -b accepts .sam / .bam (BAM via a samtools pipe) / - (stdin stream)
+#   -b accepts .sam / .bam / - (stdin stream); BAM decoded natively (zlib)
+#      or via a samtools pipe fallback when built without zlib
 #   -x accepts v2 blocks and v1 flat TSVs
 
 python scripts/build_label_Y.py -b rd_2_ref.sorted.bam -x X.block -r ref.fna -k 19 > Y_py.block
@@ -127,8 +131,9 @@ auto-detected hardware concurrency):
   read-only — no locks needed on lookups) and emit feature rows. Each worker
   buffers output locally and merges into the shared buffer in large chunks
   under a mutex, so lock contention is negligible.
-- **gen-y** — producer-consumer. The main thread streams SAM/BAM records (BAM
-  via a `samtools view` pipe) into a bounded queue (capacity 4096,
+- **gen-y** — producer-consumer. The main thread streams SAM/BAM records
+  (native BAM decode via zlib, or a `samtools view` pipe fallback) into a
+  bounded queue (capacity 4096,
   condition-variable synchronised). Each worker independently looks up the
   read's X regions, fetches reference slices through a **per-thread** faidx
   file handle (a shared `FILE*` has seek races — see fixed bugs below), and

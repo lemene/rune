@@ -15,6 +15,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "bam.hpp"
 #include "format.hpp"
 #include "kmer.hpp"
 #include "options.hpp"
@@ -233,10 +234,12 @@ public:
         char pbuf[64];
         snprintf(pbuf, sizeof pbuf, "k=%d", k);
         write_prologue(stdout, Y_V2_TYPE, Y_COLUMNS, pbuf);
-        FILE* f = open_text(sam_path);
-        // Producer-consumer: the main thread reads SAM lines into a bounded queue;
-        // workers pop and process. A tid-stride filter on a shared reader is WRONG
-        // (lines are read by whichever thread wins the race, so most get dropped).
+        // Producer-consumer: the main thread reads SAM/BAM lines into a bounded
+        // queue; workers pop and process. A tid-stride filter on a shared reader
+        // is WRONG (lines are read by whichever thread wins the race, so most
+        // get dropped). BAM is decoded natively when built with zlib (bam.hpp);
+        // otherwise it streams through `samtools view`.
+        LineSource src(sam_path);
         std::deque<std::string> q;
         std::mutex q_mtx;
         std::condition_variable q_cv;
@@ -251,7 +254,7 @@ public:
                 sam_worker(fa_path, regions, fai, st, q_mtx, q_cv, q, producer_done, out_mtx, all_rows);
             });
         std::string line;
-        while (read_line(f, line)) {
+        while (src.next(line)) {
             {
                 std::unique_lock<std::mutex> lk(q_mtx);
                 q_cv.wait(lk, [&] { return q.size() < 4096; });
@@ -259,7 +262,7 @@ public:
             }
             q_cv.notify_one();
         }
-        close_text(f, sam_path);
+        src.close();
         {
             std::lock_guard<std::mutex> lk(q_mtx);
             producer_done = true;
