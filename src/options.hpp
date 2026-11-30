@@ -9,7 +9,7 @@
 struct XParams {
     int k = 19;
     double t_ratio = 0.5;
-    long long global_cov = -1;   // < 0: estimate from median window count
+    long long global_cov = -1;   // < 0: auto (histogram peak, median fallback)
     int max_gap = 3;
     long long strong_cov = -1;   // < 0: max(10, 0.3 * coverage)
     long long min_len = 1;       // physical length floor; 1 keeps short segments
@@ -28,7 +28,7 @@ struct TrainOpts {
 // The first positional argument is a named subcommand; numeric aliases (1-4)
 // are kept for backward compatibility.
 struct Options {
-    enum class Command { GenX, GenY, Train, Predict, Unknown };
+    enum class Command { GenX, GenY, Train, Predict, ExportTsv, Unknown };
 
     Command command = Command::Unknown;
     bool helpRequested = false;
@@ -38,7 +38,7 @@ struct Options {
 
     // Shared paths.
     std::string reads;      // -i
-    std::string kmerFile;   // -t
+    std::string kmerFile;   // -c (kmer count table; -t is taken by threads)
     std::string output;     // -o
 
     // gen-y / train / predict paths.
@@ -59,6 +59,7 @@ struct Options {
         if (s == "gen-y" || s == "2") return Command::GenY;
         if (s == "train" || s == "3") return Command::Train;
         if (s == "predict" || s == "4") return Command::Predict;
+        if (s == "export-tsv") return Command::ExportTsv;
         return Command::Unknown;
     }
 
@@ -114,8 +115,10 @@ struct Options {
         if (key == "-i" || key == "--input") {
             reads = val;
             if (command == Command::Predict) fromReads = true;
-        } else if (key == "-t" || key == "--kmers") {
+        } else if (key == "-c" || key == "--kmers") {
             kmerFile = val;
+        } else if (key == "-t" || key == "--threads") {
+            threads = std::atoi(val.c_str());
         } else if (key == "-k" || key == "--kmer-len") {
             xp.k = std::atoi(val.c_str());
         } else if (key == "-o" || key == "--output") {
@@ -159,8 +162,6 @@ struct Options {
             train.seed = std::atoi(val.c_str());
         } else if (key == "--test") {
             train.test = std::atof(val.c_str());
-        } else if (key == "--threads") {
-            threads = std::atoi(val.c_str());
         } else {
             return false;
         }
@@ -171,7 +172,7 @@ struct Options {
         switch (command) {
         case Command::GenX:
             if (reads.empty() || kmerFile.empty()) {
-                std::cerr << "[rune] gen-x requires -i reads -t kmers.tsv\n";
+                std::cerr << "[rune] gen-x requires -i reads -c kmers.tsv\n";
                 return false;
             }
             break;
@@ -197,7 +198,13 @@ struct Options {
                 return false;
             }
             if (fromReads && (reads.empty() || kmerFile.empty())) {
-                std::cerr << "[rune] predict data mode requires -i reads -t kmers.tsv\n";
+                std::cerr << "[rune] predict data mode requires -i reads -c kmers.tsv\n";
+                return false;
+            }
+            break;
+        case Command::ExportTsv:
+            if (reads.empty()) {
+                std::cerr << "[rune] export-tsv requires -i file.block [-o out.tsv]\n";
                 return false;
             }
             break;
@@ -211,19 +218,25 @@ struct Options {
         os << "rune - Runs Uncover Nucleotide Errors\n"
            << "Usage: rune <command> [options]\n"
            << "Commands (numeric aliases 1-4 also accepted):\n"
-           << "  gen-x    Generate feature matrix X:\n"
-           << "           rune gen-x -i reads.fq -t kmers.tsv -k 19 [-o X.tsv]\n"
+           << "Common options: -t N / --threads N (0 = auto), -h help\n"
+           << "  gen-x    Generate feature matrix X (block format v2):\n"
+           << "           rune gen-x -i reads.fq -c kmers.tsv -k 19 [-o X.block] [-t N]\n"
            << "           [--global-cov C] [--t-ratio 0.5] [--max-gap 3]\n"
-           << "           [--strong-cov N] [--min-len 1] [--threads N]\n"
-           << "  gen-y    Generate labels Y (SAM text or BAM; BAM needs samtools in PATH):\n"
-           << "           rune gen-y -b aln.sam -x X.tsv -r ref.fna -k 19 [-o Y.tsv]\n"
-           << "           rune gen-y -b aln.bam -x X.tsv -r ref.fna -k 19 [-o Y.tsv]\n"
-           << "  train    Train random forest:\n"
-           << "           rune train -x X.tsv -y Y.tsv -m model.txt [--trees 100]\n"
-           << "           [--depth 15] [--leaf 5] [--seed 42] [--test 0.2] [--threads N]\n"
-           << "  predict  Predict from X file:\n"
-           << "           rune predict -m model.txt -x X.tsv [-r reads.fq | -b NB] [-o prefix]\n"
+           << "           threshold T is auto-derived from the kmer count histogram\n"
+           << "           (T = floor(c* * t_ratio), c* = first significant peak;\n"
+           << "           falls back to the median window count if no peak is found)\n"
+           << "           [--strong-cov N] [--min-len 1]\n"
+           << "  gen-y    Generate labels Y (block format v2; SAM text or BAM,\n"
+           << "           BAM needs samtools in PATH):\n"
+           << "           rune gen-y -b aln.sam -x X.block -r ref.fna -k 19 [-o Y.block]\n"
+           << "  train    Train random forest (accepts v1 flat TSV and v2 blocks):\n"
+           << "           rune train -x X.block -y Y.block -m model.txt [--trees 100]\n"
+           << "           [--depth 15] [--leaf 5] [--seed 42] [--test 0.2] [-t N]\n"
+           << "  predict  Predict from X file (v1 or v2):\n"
+           << "           rune predict -m model.txt -x X.block [-r reads.fq | -b NB] [-o prefix]\n"
            << "           or from raw reads: rune predict -m model.txt -i reads.fq\n"
-           << "                              -t kmers.tsv -k 19 [-o prefix]\n";
+           << "                              -c kmers.tsv -k 19 [-o prefix]\n"
+           << "  export-tsv  Convert a v2 block file to flat TSV:\n"
+           << "           rune export-tsv -i X.block [-o X.tsv]\n";
     }
 };

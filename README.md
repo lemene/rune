@@ -11,12 +11,15 @@ dataset-level error rates.
 
 ```
 rune/
-├── src/                      # Main C++ implementation (single binary, four subcommands)
+├── src/                      # Main C++ implementation (single binary, five subcommands)
 │   ├── rune.cpp              # main + subcommand dispatch + training/inference
 │   ├── dataset.hpp           # gen-x / gen-y dataset construction
+│   ├── format.hpp            # v2 block format writer/readers (+ v1 flat compatibility)
 │   ├── kmer.hpp              # k-mer encoding, count table, depth estimation
 │   ├── options.hpp           # CLI argument parsing
 │   └── sequence.hpp          # FASTA/FASTQ/gz reading, faidx fetch
+├── docs/
+│   └── format-v2.md         # v2 block output format (native; export-tsv converts to flat TSV)
 ├── scripts/                  # Python reference implementations (cross-validation)
 │   ├── build_feature_X.py    # Python mirror of gen-x (per-segment aligned)
 │   ├── build_label_Y.py      # Python mirror of gen-y (pysam)
@@ -62,31 +65,34 @@ minimap2 -t 8 -ax map-ont ../ref/ref.fna.gz ../badread-r10/data/reads.fastq \
 ### 1. Generate features X
 
 ```bash
-# C++ (recommended; depth/threshold/strong_cov are all estimated automatically)
-rune gen-x -i reads.fastq -t rd_k19.tsv -k 19 -o X.tsv
+# C++ (recommended; threshold/strong_cov are estimated automatically from the
+# kmer count histogram — peak c*, median fallback, --global-cov to override)
+rune gen-x -i reads.fastq -c rd_k19.tsv -k 19 -o X.block
 #   optional: --global-cov C   --t-ratio 0.5   --min-len 1
-#             --strong-cov N   --max-gap 3    --threads N
+#             --strong-cov N   --max-gap 3    -t N (threads)
 # gzipped input is supported directly (-i reads.fastq.gz)
+# output is the v2 block format (see docs/format-v2.md)
 
 # Python reference (output should match the C++ version byte-for-byte,
-# up to 4th-decimal float rounding in ~14 lines)
-python scripts/build_feature_X.py -i reads.fastq -k rd_k19.tsv --kmer_len 19 > X_py.tsv
+# up to 4th-decimal float rounding in a few lines)
+python scripts/build_feature_X.py -i reads.fastq -k rd_k19.tsv --kmer_len 19 > X_py.block
 ```
 
 ### 2. Generate labels Y (requires alignment)
 
 ```bash
-rune gen-y -b rd_2_ref.sorted.bam -x X.tsv -r ref.fna -k 19 -o Y.tsv
+rune gen-y -b rd_2_ref.sorted.bam -x X.block -r ref.fna -k 19 -o Y.block
 #   -b accepts .sam / .bam (BAM via a samtools pipe) / - (stdin stream)
+#   -x accepts v2 blocks and v1 flat TSVs
 
-python scripts/build_label_Y.py -b rd_2_ref.sorted.bam -x X.tsv -r ref.fna -k 19 > Y_py.tsv
+python scripts/build_label_Y.py -b rd_2_ref.sorted.bam -x X.block -r ref.fna -k 19 > Y_py.block
 ```
 
 ### 3. Train
 
 ```bash
 # C++ (random forest, tree-level parallelism, model stored as text)
-rune train -x X.tsv -y Y.tsv -m model.txt --trees 100
+rune train -x X.block -y Y.block -m model.txt --trees 100
 
 # sklearn route (optional, for comparison)
 python scripts/train_and_save_model.py -x X.tsv -y Y.tsv    # -> rf_error_model.pkl
@@ -96,24 +102,71 @@ python scripts/export_rf.py                                  # -> rf_model.txt (
 ### 4. Predict
 
 ```bash
-# from an X file
-rune predict -m model.txt -x X.tsv -r reads.fastq -o out_
+# from an X file (v2 block or v1 flat TSV)
+rune predict -m model.txt -x X.block -r reads.fastq -o out_
 # directly from reads (runs gen-x internally)
-rune predict -m model.txt -i reads.fastq -t rd_k19.tsv -k 19 -o out_
-# outputs: out_predicted_regions.tsv / out_predicted_per_read.tsv / global report
+rune predict -m model.txt -i reads.fastq -c rd_k19.tsv -k 19 -o out_
+# outputs: out_predicted_regions.block (v2) / out_predicted_per_read.tsv / global report
 ```
 
+### 5. Convert blocks to flat TSV
+
+```bash
+rune export-tsv -i X.block -o X.tsv     # v1 schema: Read_Name + Read_Zero_Ratio rebuilt from block headers
+rune export-tsv -i Y.block > Y.tsv      # stdout works too; v1 input passes through
+```
+
+## Parallel architecture
+
+All heavy subcommands are multithreaded (`-t N` / `--threads N`, default:
+auto-detected hardware concurrency):
+
+- **gen-x** — producer-consumer. The main thread reads FASTQ records (plain or
+  gzipped) and pushes them into a bounded queue; worker threads pop one read at
+  a time, look up k-mer counts (the count table is loaded once and is
+  read-only — no locks needed on lookups) and emit feature rows. Each worker
+  buffers output locally and merges into the shared buffer in large chunks
+  under a mutex, so lock contention is negligible.
+- **gen-y** — producer-consumer. The main thread streams SAM/BAM records (BAM
+  via a `samtools view` pipe) into a bounded queue (capacity 4096,
+  condition-variable synchronised). Each worker independently looks up the
+  read's X regions, fetches reference slices through a **per-thread** faidx
+  file handle (a shared `FILE*` has seek races — see fixed bugs below), and
+  counts errors from the CIGAR. Structured rows are finally sorted by
+  (read name, region start) in a single pass and written as v2 blocks; the
+  final sort/write stage is single-threaded because the block format requires
+  per-read grouping.
+- **train** — random forest parallelism at **tree level**: each tree is an
+  independent task over the full sample set.
+- **predict** — `-i` (from-reads) mode runs the gen-x producer-consumer
+  pipeline internally; RF inference and per-read aggregation are
+  single-threaded.
+
+Dispatch is a strict producer-consumer queue, never row-index modulo threading
+(a modulo dispatch silently drops rows under a shared reader — see fixed bugs).
+
 ## Key conventions
+
+**Output format v2 (block)**: per-region tables are FASTA-style blocks — a `>`
+header per read carries the read name plus read-level attributes (`length`,
+`zero_ratio`), followed by region rows that repeat neither the read name nor
+any read-level value. Metadata lines start with `##` (file type, columns,
+params). gen-y outputs one block per X read, including explicit empty blocks
+for reads whose alignments produced no usable regions. Spec:
+`docs/format-v2.md`. train / `predict -x` / gen-y auto-detect v1 (flat) and
+v2 (block) inputs; `export-tsv` converts v2 back to v1 (rebuilding
+`Read_Name` and `Read_Zero_Ratio` columns from the block header).
 
 **Coordinate join**: X's `(Start, Length)` corresponds to Y's
 `(Start, Start+Length+k-1)` (the physical window extends by k-1; with k=19 the
 Y interval is 18 longer than the X interval). Training joins on
 `(Read_Name, X.Start) == Y.Region_Start` — do not mistake the +18 for a mismatch.
 
-**The Covered column** (7th column of Y): 1 = region fully inside the aligned
-block; 0 = region partially extends into a soft clip (Y is systematically
-underestimated there). Regions entirely outside the alignment are **not
-emitted**. Training on both sides discards `Covered=0` rows.
+**The Covered field** (last region column of Y; 7th column in v1 flat exports):
+1 = region fully inside the aligned block; 0 = region partially extends into a
+soft clip (Y is systematically underestimated there). Regions entirely outside
+the alignment are **not emitted**. Training on both sides discards `Covered=0`
+rows.
 
 **Reverse strand**: in SAM/BAM, reverse-strand alignments (flag 0x10) store SEQ
 in reference orientation. gen-y transforms regions via `[s,e) -> [L-e, L-s)`
@@ -124,14 +177,31 @@ works).
 
 | Meaning | C++ | Python |
 |---|---|---|
-| Depth d | `--global-cov` (default: median window count over first 4000 reads) | `--global_cov` (same estimator) |
+| Depth d | `--global-cov` (default: histogram peak c*, median fallback) | `--global_cov` (same estimator) |
 | Threshold T | `max(2, floor(d·t_ratio))`, t_ratio default 0.5 | same |
 | Strong-signal cutoff | `--strong-cov` (default `max(10, floor(0.3·d))`) | `--strong_cov` (same) |
 | Min physical length | `--min-len` default 1 (m=1 short runs contain real events; do not drop) | `--min_len` default 1 |
 | Merge gap | `--max-gap` default 3 (no merge if the gap contains count ≥ strong_cov) | `--max_gap` |
 
-## Critical fixed bugs (do not regress; see .codebuddy/rules/rune-project.md)
+**Automatic threshold (histogram peak)**: by default T is derived from the
+k-mer count table histogram — smooth it (moving sum, window 3) and take the
+first local maximum that passes the guards: position ≥ 3 (skips the count-1
+error spike); the search **skips the initial monotone decay** after the spike
+(on noisy reads ~90% of distinct k-mers sit at count 1 and their smoothing
+shoulder forms a large fake bump right next to the cliff); the significance
+baseline is the max smoothed height among bins ≥ 3 (not the global max, which
+the count-1 spike would suppress); height ≥ 10% of that baseline; LEFT support
+(min of the 3 bins before the peak ≥ 2% of the peak — rejects shoulders
+rising straight out of a spike cliff) and RIGHT support (min of the 3 bins
+after ≥ 5% — coverage peaks decay smoothly, error-tail bumps collapse).
+T = floor(c* · t_ratio); c* also feeds the strong_cov heuristic. If no peak
+qualifies (degenerate or heavily contaminated tables), the estimator falls
+back to the median window count over the first 4000 reads. `--global-cov`
+overrides everything (t_src=manual). The threshold source is recorded in the
+`## params:` line (`t_src=peak|median|manual`, plus `peak=<c*>` when a peak
+was found).
 
+## Critical fixed bugs (do not regress; see .codebuddy/rules/rune-project.md)
 1. **Canonical lookup**: jellyfish `-C` tables store the lexicographically
    smaller of kmer/revcomp; every lookup must canonicalize first.
 2. **Y coordinates**: physical interval is half-open `[s, s+m+k-1)`; reverse
@@ -142,3 +212,9 @@ works).
    silently drops rows (the cause of "gen-y produced too few rows"); use a
    producer-consumer queue.
 5. **Thread safety**: reference-sequence fetches need a per-thread file handle.
+6. **Histogram peak estimation**: the count-1 error spike's smoothing shoulder
+   forms a large fake local max (observed on Badread R10: a 6M-tall bump at
+   count 3 next to a 90M spike, while the true coverage peak at 18 has only
+   1.1M). The significance baseline must be computed over bins ≥ 3, and the
+   initial monotone decay must be skipped before searching for the peak.
+

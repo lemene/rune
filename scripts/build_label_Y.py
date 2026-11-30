@@ -1,34 +1,52 @@
 import argparse
 import sys
 import pysam
-import pandas as pd
 
 def load_x_regions(x_file, kmer_len):
     """
-    Read the X feature file, extract Read_Name and Start, and compute the
-    physical intervals. Returns {read_name: [(phys_start, phys_end_exclusive), ...]}
+    Read the X file (v1 flat TSV or v2 block, see docs/format-v2.md), extract
+    the read name and Start, and compute the physical intervals.
+    Returns {read_name: [(phys_start, phys_end_exclusive), ...]}
     """
     regions_dict = {}
     print(f"reading X feature file: {x_file}", file=sys.stderr)
-    
-    # read only the needed columns to save memory
-    df = pd.read_csv(x_file, sep='\t', usecols=['Read_Name', 'Start', 'Length'])
-    
-    for _, row in df.iterrows():
-        read_name = row['Read_Name']
-        kmer_start = int(row['Start'])
-        kmer_count = int(row['Length'])
-        
-        # coordinate conversion: k-mer index -> physical base coordinates
-        # window i covers bases [i, i+k-1]. A run of windows [s, s+m-1] has
-        # physical interval (inclusive) [s, s+m-1+k-1]; half-open end = s+m+k-1
-        phys_start = kmer_start
-        phys_end_exclusive = kmer_start + kmer_count + kmer_len - 1
-        
-        if read_name not in regions_dict:
-            regions_dict[read_name] = []
-        regions_dict[read_name].append((phys_start, phys_end_exclusive))
-        
+
+    with open_maybe_gzip(x_file, 'rt') as f:
+        first = f.readline()
+        v2 = first.startswith('##')
+        if v2:
+            cur = None
+            for line in f:
+                line = line.rstrip('\n')
+                if not line or line.startswith('##'):
+                    continue
+                if line.startswith('>'):
+                    cur = line[1:].split('\t')[0]
+                    continue
+                if cur is None:
+                    continue
+                parts = line.split('\t')
+                if len(parts) < 5:
+                    continue
+                kmer_start = int(parts[0])
+                kmer_count = int(parts[1])
+                regions_dict.setdefault(cur, []).append(
+                    (kmer_start, kmer_start + kmer_count + kmer_len - 1))
+        else:
+            header = first.rstrip('\n').split('\t')
+            idx_name = header.index('Read_Name')
+            idx_start = header.index('Start')
+            idx_len = header.index('Length')
+            for line in f:
+                parts = line.rstrip('\n').split('\t')
+                if len(parts) < len(header):
+                    continue
+                read_name = parts[idx_name]
+                kmer_start = int(parts[idx_start])
+                kmer_count = int(parts[idx_len])
+                regions_dict.setdefault(read_name, []).append(
+                    (kmer_start, kmer_start + kmer_count + kmer_len - 1))
+
     print(f"loaded {len(regions_dict)} reads containing zero regions", file=sys.stderr)
     return regions_dict
 
@@ -114,15 +132,20 @@ def main():
     bam = pysam.AlignmentFile(args.bam, "rb")
     
     # Y header (Covered: 1=fully inside alignment, 0=partially covered / Y underestimated)
-    print("Read_Name\tRegion_Start\tRegion_End\tMismatch\tInsertion\tDeletion\tCovered")
-    
+    # v2 block output: one block per X read; reads whose alignments yielded no
+    # rows get an explicit empty block (same semantics as C++ gen-y).
+    print("## rune-y v2")
+    print("## columns: Region_Start\tRegion_End\tMismatch\tInsertion\tDeletion\tCovered")
+    print(f"## params: k={args.kmer_len}")
+
+    rows = []
     # iterate over BAM (if sorted+indexed, bam.fetch() per chromosome is faster)
     for aln in bam.fetch(until_eof=True):
         if aln.is_unmapped or aln.is_secondary or aln.is_supplementary:
             continue
-            
+
         read_name = aln.query_name
-        
+
         if read_name in regions_dict:
             # X regions are in original read orientation; for reverse-strand
             # alignments (flag 0x10) query_sequence is in reference orientation
@@ -152,10 +175,21 @@ def main():
 
                 # output original X coordinates (train joins on Start);
                 # the reverse-strand transform is only used internally for counting
-                print(f"{read_name}\t{s}\t{e}\t{mm}\t{ins}\t{dele}\t{covered}")
-                
+                rows.append((read_name, s, e, mm, ins, dele, covered))
+
     bam.close()
     ref_fasta.close()
+
+    # sort by (read, region start) exactly like C++ gen-y, then emit one block
+    # per X read; X reads without any emitted row get an empty block.
+    rows.sort(key=lambda r: (r[0], r[1]))
+    i = 0
+    for read_name in sorted(regions_dict.keys()):
+        print(f">{read_name}")
+        while i < len(rows) and rows[i][0] == read_name:
+            r = rows[i]
+            print(f"{r[1]}\t{r[2]}\t{r[3]}\t{r[4]}\t{r[5]}\t{r[6]}")
+            i += 1
     print("Y label construction finished", file=sys.stderr)
 
 if __name__ == "__main__":

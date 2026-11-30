@@ -99,14 +99,15 @@ def estimate_median_cov(reads_path, k, kmer_counts, sample_reads=4000):
 def process_read_features(read_name, seq, kmer_counts, global_dynamic_T, k, max_gap, strong_cov, min_len):
     """
     Compute read-level global features and extract local relative features
-    for every zero run.
+    for every zero run. Returns a list of region rows (v2 schema), or [] if
+    the read is too short. Mirrors C++ gen-x (XRow with read_len).
     """
     seq_len = len(seq)
-    if seq_len < k: return
+    if seq_len < k: return []
 
     binary_seq = []
     kmer_list = []
-    
+
     # 1. build the 0/1 sequence
     for i in range(seq_len - k + 1):
         kmer = seq[i:i+k]
@@ -116,13 +117,13 @@ def process_read_features(read_name, seq, kmer_counts, global_dynamic_T, k, max_
         kmer_list.append(count)
 
     total_kmers = len(binary_seq)
-    if total_kmers == 0: return
+    if total_kmers == 0: return []
 
     # ================= read-level global features =================
     read_zero_ratio = binary_seq.count(0) / total_kmers
     # mean coverage over valid (>= threshold) windows of this read
     valid_counts = [c for c in kmer_list if c >= global_dynamic_T]
-    read_avg_cov = np.mean(valid_counts) if valid_counts else 1e-5 
+    read_avg_cov = np.mean(valid_counts) if valid_counts else 1e-5
     # guard against division by zero for garbage reads
     # ========================================================
 
@@ -143,30 +144,82 @@ def process_read_features(read_name, seq, kmer_counts, global_dynamic_T, k, max_
     # 3. merge and filter
     final_regions = merge_and_filter_regions(raw_regions, kmer_list, max_gap, strong_cov, min_len, k)
 
-    # 4. extract local relative features and output
+    # 4. extract local relative features
+    rows = []
     for start_idx, end_idx in final_regions:
         region_len = end_idx - start_idx + 1
-        
+
         # absolute coverage inside the region
         region_counts = kmer_list[start_idx:end_idx+1]
         region_abs_cov = np.mean(region_counts)
-        
+
         # boundary coverage (5 windows each side)
         left_win = kmer_list[max(0, start_idx - 5) : start_idx]
         right_win = kmer_list[end_idx + 1 : min(total_kmers, end_idx + 6)]
         boundary_counts = left_win + right_win
         boundary_abs_cov = np.mean(boundary_counts) if boundary_counts else 0.0
-        
+
         # normalize by read_avg_cov
         boundary_cov_ratio = boundary_abs_cov / read_avg_cov
         region_rel_cov = region_abs_cov / read_avg_cov
-        
+
         # position relative to the global threshold
         threshold_rel_pos = (region_abs_cov - global_dynamic_T) / global_dynamic_T
 
-        # output: read name, start (join key), length, read-level features
-        print(f"{read_name}\t{start_idx}\t{region_len}\t{read_zero_ratio:.4f}\t"
-              f"{boundary_cov_ratio:.4f}\t{region_rel_cov:.4f}\t{threshold_rel_pos:.4f}")
+        rows.append((read_name, seq_len, start_idx, region_len,
+                     read_zero_ratio, boundary_cov_ratio, region_rel_cov, threshold_rel_pos))
+    return rows
+
+def estimate_peak_cov(kmer_counts):
+    """Automatic threshold from the kmer count histogram. Mirrors C++
+    estimate_peak_cov (kmer.hpp) exactly: histogram of table counts, moving-sum
+    smoothing (window 3), then:
+      - significance baseline = max smoothed height among bins >= 3 (NOT the
+        global max: on noisy reads ~90% of distinct kmers sit at count 1);
+      - skip the initial monotone decay (the count-1 error spike's smoothing
+        shoulder); the coverage peak is where the histogram rises again;
+      - first local max passing: height >= 10% of baseline, LEFT support
+        min(sm[i-3..i-1]) >= 2% of the peak, RIGHT support min(next 3 bins)
+        >= 5% (coverage peaks decay smoothly, error bumps collapse).
+    Returns the peak position (count value), or -1 if none (caller falls back
+    to median)."""
+    CAP = 1 << 20
+    if not kmer_counts: return -1
+    maxc = max(kmer_counts.values())
+    if maxc < 3: return -1
+    nbins = min(maxc, CAP) + 1
+    hist = [0] * nbins
+    for c in kmer_counts.values():
+        hist[c if c < CAP else CAP] += 1
+    sm = [0] * nbins
+    for i in range(nbins):
+        s = hist[i]
+        if i > 0: s += hist[i - 1]
+        if i + 1 < nbins: s += hist[i + 1]
+        sm[i] = s
+    H = 0
+    for i in range(3, nbins):
+        if sm[i] > H: H = sm[i]
+    if H == 0: return -1
+    i = 3
+    while i + 1 < nbins and sm[i] <= sm[i - 1]:
+        i += 1
+    if i + 1 >= nbins: return -1
+    while i + 1 < nbins:
+        if not (sm[i] > sm[i - 1] and sm[i] >= sm[i + 1]):
+            i += 1; continue
+        if sm[i] * 10 < H:
+            i += 1; continue
+        minL = min(sm[i - 3], sm[i - 2], sm[i - 1])
+        if minL * 50 < sm[i]:
+            i += 1; continue
+        minR = sm[i + 1]
+        if i + 2 < nbins and sm[i + 2] < minR: minR = sm[i + 2]
+        if i + 3 < nbins and sm[i + 3] < minR: minR = sm[i + 3]
+        if minR * 20 < sm[i]:
+            i += 1; continue
+        return i
+    return -1
 
 def main():
     parser = argparse.ArgumentParser(
@@ -196,13 +249,26 @@ def main():
             if len(parts) >= 2:
                 kmer_counts[parts[0]] = int(parts[1])
 
-    # depth d: use --global_cov if given, else median window count (same as C++)
+    # threshold source precedence (mirrors C++ gen-x): --global_cov (manual) >
+    # histogram peak (auto) > median window count (fallback).
+    # C++ stores cov as long long (atoll truncates); do the same here so the
+    # params line and T match byte-for-byte.
+    peak = -1
     if args.global_cov is not None:
-        d = args.global_cov
+        d = int(args.global_cov)
+        t_src = "manual"
         print(f"coverage set by --global_cov: d = {d}", file=sys.stderr)
     else:
-        d = estimate_median_cov(args.input, args.kmer_len, kmer_counts, args.sample_reads)
-        print(f"estimated coverage d = {d:.1f} (median window count over first {args.sample_reads} reads)", file=sys.stderr)
+        peak = estimate_peak_cov(kmer_counts)
+        if peak >= 0:
+            t_src = "peak"
+            d = peak
+            print(f"coverage peak c* = {peak} (first significant histogram peak)", file=sys.stderr)
+        else:
+            t_src = "median"
+            print("no significant peak, falling back to median window count", file=sys.stderr)
+            d = int(estimate_median_cov(args.input, args.kmer_len, kmer_counts, args.sample_reads))
+            print(f"estimated coverage d = {d} (median window count over first {args.sample_reads} reads)", file=sys.stderr)
     if d < 5:
         print("[warn] coverage too low, threshold unreliable", file=sys.stderr)
 
@@ -212,12 +278,28 @@ def main():
           f"max_gap={args.max_gap} min_len={args.min_len}", file=sys.stderr)
 
     print("extracting features...", file=sys.stderr)
-    # X file header (absolute coverage intentionally omitted)
-    print("Read_Name\tStart\tLength\tRead_Zero_Ratio\tBoundary_Cov_Ratio\tRegion_Rel_Cov\tThreshold_Rel_Pos")
 
+    # Collect all rows, then sort by (read, start) exactly like C++ gen-x, so
+    # the v2 block output is byte-comparable with the C++ version.
+    all_rows = []
     for read_name, seq in parse_fasta_fastq(args.input):
-        process_read_features(read_name, seq, kmer_counts, global_dynamic_T, args.kmer_len,
-                              args.max_gap, strong_cov, args.min_len)
+        all_rows.extend(process_read_features(read_name, seq, kmer_counts, global_dynamic_T,
+                                              args.kmer_len, args.max_gap, strong_cov, args.min_len))
+    all_rows.sort(key=lambda r: (r[0], r[2]))
+
+    # v2 block output (see docs/format-v2.md). Read_Zero_Ratio is a read-level
+    # attribute and lives in the block header, not in the region rows.
+    print("## rune-x v2")
+    print("## columns: Start\tLength\tBoundary_Cov_Ratio\tRegion_Rel_Cov\tThreshold_Rel_Pos")
+    print(f"## params: k={args.kmer_len} d={d} T={global_dynamic_T} t_src={t_src}"
+          + (f" peak={peak}" if peak >= 0 else "")
+          + f" strong_cov={strong_cov} max_gap={args.max_gap} min_len={args.min_len}")
+    cur = None
+    for name, seq_len, start_idx, region_len, zr, bcr, rrc, trp in all_rows:
+        if name != cur:
+            cur = name
+            print(f">{name}\tlength={seq_len}\tzero_ratio={zr:.4f}")
+        print(f"{start_idx}\t{region_len}\t{bcr:.4f}\t{rrc:.4f}\t{trp:.4f}")
 
 if __name__ == "__main__":
     main()

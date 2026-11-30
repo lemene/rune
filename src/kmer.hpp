@@ -89,3 +89,72 @@ inline long long estimate_median_cov(const std::string& reads_path, const KmerTa
     for (size_t c = 0; c < hist.size(); c++) { acc += hist[c]; if (acc >= half) return (long long)c; }
     return 0;
 }
+
+// Automatic threshold from the k-mer count histogram (see README): build a
+// histogram of table counts, smooth it (moving sum, window 3), and take the
+// first qualifying local maximum as the coverage peak c*. The caller then
+// uses T = floor(c* * t_ratio).
+//
+// Why the guards: real data always has a sharp error-k-mer spike at low
+// counts (often taller than the coverage peak), and its smoothing creates
+// shoulder bumps right next to the cliff — a naive left-to-right local-max
+// search lands on those. Guards, all integer-exact (mirrored 1:1 in the
+// Python reference):
+//   1. position >= 3 (kills the count-1/2 boundary spike);
+//   2. SIGNIFICANCE BASELINE = max smoothed height among bins >= 3, NOT the
+//      global max. On noisy reads (Badread R10) ~90% of distinct k-mers sit
+//      at count 1; a global baseline would suppress every real peak.
+//   3. SKIP the initial monotone decay: the error spike's smoothing shoulder
+//      decays across the next few bins (85M species at count 1, 5M at 2, ...).
+//      The coverage peak is where the histogram RISES again; any local max
+//      before that rise is just the spike's shoulder (observed: a 6M-tall
+//      bump at count 3 next to the 90M spike, while the true peak at 18 has
+//      1.1M). Scanning starts at the first re-rise.
+//   4. height >= 10% of the eligible-region baseline (skips tail wiggles);
+//   5. LEFT support: min(sm[i-3..i-1]) >= 2% of sm[i] — the peak must rise
+//      from a populated slope, not straight out of a spike's cliff wall;
+//   6. RIGHT support: min over the next 3 bins >= 5% of sm[i] — coverage
+//      peaks decay smoothly (Poisson), error-tail bumps collapse to ~0.
+// Returns the peak position (count value), or -1 when no peak qualifies
+// (caller falls back to the median estimator).
+inline long long estimate_peak_cov(const KmerTable& table)
+{
+    const size_t CAP = 1 << 20;   // contaminant k-mers can reach huge counts
+    uint32_t maxc = 0;
+    for (const auto& kv : table.m) if (kv.second > maxc) maxc = kv.second;
+    if (maxc < 3) return -1;      // no meaningful histogram
+    size_t nbins = (size_t)std::min<uint32_t>(maxc, (uint32_t)CAP) + 1;
+    std::vector<uint64_t> hist(nbins, 0);
+    for (const auto& kv : table.m) hist[std::min<size_t>(kv.second, CAP)]++;
+
+    // moving sum, window 3 (integer arithmetic: deterministic and easy to
+    // mirror exactly in the Python reference implementation)
+    std::vector<uint64_t> sm(nbins, 0);
+    for (size_t i = 0; i < nbins; i++) {
+        uint64_t s = hist[i];
+        if (i > 0) s += hist[i - 1];
+        if (i + 1 < nbins) s += hist[i + 1];
+        sm[i] = s;
+    }
+    uint64_t H = 0;
+    for (size_t i = 3; i < nbins; i++) if (sm[i] > H) H = sm[i];
+    if (H == 0) return -1;
+
+    // skip the initial monotone decay (error-spike shoulder)
+    size_t i = 3;
+    while (i + 1 < nbins && sm[i] <= sm[i - 1]) i++;
+    if (i + 1 >= nbins) return -1;   // decayed to the end: no coverage peak
+
+    for (; i + 1 < nbins; i++) {
+        if (!(sm[i] > sm[i - 1] && sm[i] >= sm[i + 1])) continue;    // local max
+        if (sm[i] * 10 < H) continue;                               // significance
+        uint64_t minL = std::min(std::min(sm[i - 3], sm[i - 2]), sm[i - 1]);
+        if (minL * 50 < sm[i]) continue;                            // left support
+        uint64_t minR = sm[i + 1];
+        if (i + 2 < nbins && sm[i + 2] < minR) minR = sm[i + 2];
+        if (i + 3 < nbins && sm[i + 3] < minR) minR = sm[i + 3];
+        if (minR * 20 < sm[i]) continue;                            // right support
+        return (long long)i;
+    }
+    return -1;
+}

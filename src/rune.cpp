@@ -146,74 +146,45 @@ static int32_t build_tree_rec(const vector<Sample>& data, vector<uint32_t>& idx,
 static void run_step3(const string& x_path, const string& y_path, const string& model_out,
                       const TrainOpts& o, int nthreads)
 {
-    // read X (keep Start for joining with Y)
+    // read X (v1 or v2; keep Start for joining with Y)
     struct RawX { uint32_t start; uint32_t gid; float x[5]; };
     vector<RawX> raw;
     unordered_map<string, uint32_t> read_ids;
     {
-        FILE* f = open_text(x_path);
-        string line;
-        bool first = true;
-        while (read_line(f, line)) {
-            if (first) { first = false; continue; }
-            size_t t1 = line.find('\t'); if (t1 == string::npos) continue;
-            size_t t2 = line.find('\t', t1 + 1); if (t2 == string::npos) continue;
-            string rn = line.substr(0, t1);
+        XInput xin = read_x_file(x_path);
+        raw.reserve(xin.rows.size());
+        for (auto& r : xin.rows) {
             uint32_t gid;
-            auto it = read_ids.find(rn);
-            if (it == read_ids.end()) { gid = (uint32_t)read_ids.size(); read_ids[rn] = gid; }
+            auto it = read_ids.find(r.read);
+            if (it == read_ids.end()) { gid = (uint32_t)read_ids.size(); read_ids[r.read] = gid; }
             else gid = it->second;
             RawX s{};
-            s.start = (uint32_t)atoll(line.c_str() + t1 + 1);
+            s.start = r.start;
             s.gid = gid;
-            size_t q = t2 + 1;
-            for (int c = 0; c < 5; c++) {
-                s.x[c] = strtof(line.c_str() + q, nullptr);
-                size_t nt = line.find('\t', q);
-                if (nt == string::npos) break;
-                q = nt + 1;
-            }
+            s.x[0] = (float)r.m;
+            s.x[1] = r.zero_ratio;
+            s.x[2] = r.boundary_ratio;
+            s.x[3] = r.region_rel;
+            s.x[4] = r.thr_rel;
             raw.push_back(s);
         }
-        close_text(f, x_path);
     }
     fprintf(stderr, "[rune] X: %zu regions, %zu reads\n", raw.size(), read_ids.size());
 
-    // read Y, join on (gid, start)
+    // read Y (v1 or v2), join on (gid, start)
     {
         unordered_map<uint64_t, uint32_t> ymap;
         size_t skipped_cov = 0;
-        FILE* f = open_text(y_path);
-        string line;
-        bool first = true;
-        while (read_line(f, line)) {
-            if (first) { first = false; continue; }
-            size_t t1 = line.find('\t'); if (t1 == string::npos) continue;
-            string rn = line.substr(0, t1);
-            auto it = read_ids.find(rn);
+        vector<YRow> yrows = read_y_file(y_path);
+        for (auto& r : yrows) {
+            auto it = read_ids.find(r.read);
             if (it == read_ids.end()) continue;
-            size_t q = t1 + 1;
-            long long col[5] = {0,0,0,0,0};
-            for (int c = 0; c < 5; c++) {
-                col[c] = atoll(line.c_str() + q);
-                size_t nt = line.find('\t', q);
-                if (nt == string::npos) break;
-                q = nt + 1;
-            }
-            // columns: Region_Start, Region_End, Mismatch, Insertion, Deletion [, Covered]
-            // optional 7th column Covered: 1=fully inside alignment, 0=partially covered
+            // Covered: 1=fully inside alignment, 0=partially covered
             // (Y underestimated); Covered=0 rows are excluded from training
-            {
-                int tabs = 0; size_t p6 = string::npos;
-                for (size_t p = line.find('\t'); p != string::npos; p = line.find('\t', p + 1)) {
-                    if (++tabs == 6) { p6 = p + 1; break; }
-                }
-                if (p6 != string::npos && atoll(line.c_str() + p6) == 0) { skipped_cov++; continue; }
-            }
-            uint64_t key = ((uint64_t)it->second << 32) | (uint64_t)(uint32_t)col[0];
-            ymap[key] = (uint32_t)(col[2] + col[3] + col[4]);
+            if (r.covered == 0) { skipped_cov++; continue; }
+            uint64_t key = ((uint64_t)it->second << 32) | (uint64_t)r.s;
+            ymap[key] = (uint32_t)(r.mm + r.ins + r.del);
         }
-        close_text(f, y_path);
         if (skipped_cov) fprintf(stderr, "[rune] dropped partially covered samples (Covered=0): %zu\n", skipped_cov);
         vector<Sample> data; data.reserve(raw.size());
         size_t matched = 0;
@@ -330,48 +301,18 @@ struct XFile {
 };
 
 static XFile load_xfile(const string& path) {
+    // v1 (flat) and v2 (block) are both accepted; rows keep file order.
+    XInput xin = read_x_file(path);
     XFile X;
-    FILE* f = open_text(path);
-    string line;
-    if (!read_line(f, line)) { fprintf(stderr, "[rune] X file is empty\n"); exit(2); }
-    vector<string> cols;
-    { size_t pp = 0;
-      while (true) { size_t nt = line.find('\t', pp);
-          cols.push_back(line.substr(pp, nt == string::npos ? string::npos : nt - pp));
-          if (nt == string::npos) break;
-          pp = nt + 1;
-      } }
-    int col_read = -1, col_start = -1, colf[5] = {-1,-1,-1,-1,-1};
-    for (size_t i = 0; i < cols.size(); i++) {
-        if (cols[i] == "Read_Name") col_read = (int)i;
-        else if (cols[i] == "Start") col_start = (int)i;
-        for (int c = 0; c < 5; c++) if (cols[i] == FEATURE_NAMES[c]) colf[c] = (int)i;
+    X.read.reserve(xin.rows.size());
+    X.start.reserve(xin.rows.size());
+    X.feat.reserve(xin.rows.size());
+    for (auto& r : xin.rows) {
+        X.read.push_back(std::move(r.read));
+        X.start.push_back(r.start);
+        X.feat.push_back({ (float)r.m, r.zero_ratio, r.boundary_ratio, r.region_rel, r.thr_rel });
     }
-    if (col_read < 0 || col_start < 0) { fprintf(stderr, "[rune] X is missing Read_Name/Start columns\n"); exit(2); }
-    for (int c = 0; c < 5; c++) if (colf[c] < 0) { fprintf(stderr, "[rune] X is missing feature column %s\n", FEATURE_NAMES[c]); exit(2); }
-    while (read_line(f, line)) {
-        if (line.empty()) continue;
-        vector<size_t> pos, nend;
-        size_t q = 0;
-        while (true) {
-            size_t nt = line.find('\t', q);
-            pos.push_back(q);
-            nend.push_back(nt);
-            if (nt == string::npos) break;
-            q = nt + 1;
-        }
-        auto cptr = [&](int c) -> const char* {
-            if (c < 0 || c >= (int)pos.size()) return "0";
-            return line.c_str() + pos[c];
-        };
-        X.read.push_back(line.substr(pos[col_read],
-                     nend[col_read] == string::npos ? string::npos : nend[col_read] - pos[col_read]));
-        X.start.push_back((uint32_t)atoll(cptr(col_start)));
-        std::array<float, 5> fr{};
-        for (int c = 0; c < 5; c++) fr[c] = strtof(cptr(colf[c]), nullptr);
-        X.feat.push_back(fr);
-    }
-    close_text(f, path);
+    if (X.read.empty()) { fprintf(stderr, "[rune] X file has no regions: %s\n", path.c_str()); exit(2); }
     return X;
 }
 
@@ -434,8 +375,7 @@ static unordered_map<string, long long> read_lengths(const string& reads_path, i
 static void run_step4_from_x(const RfModel& M, const XFile& X, long long total_bases,
                              const unordered_map<string, long long>* read_len,
                              int nthreads, const string& out_prefix)
-{
-    // parallel prediction
+{    // parallel prediction
     vector<float> pred_log(X.feat.size());
     std::atomic<size_t> cursor{0};
     auto w = [&]() {
@@ -458,14 +398,37 @@ static void run_step4_from_x(const RfModel& M, const XFile& X, long long total_b
         if (pred[i] < 0) pred[i] = 0;
         tot += pred[i];
     }
-    string p1 = out_prefix + "predicted_regions.tsv";
+    string p1 = out_prefix + "predicted_regions.block";
     {
         FILE* f = fopen(p1.c_str(), "w");
         if (!f) { fprintf(stderr, "[rune] cannot write %s\n", p1.c_str()); exit(2); }
-        fprintf(f, "Read_Name\tStart\tLength\tPredicted_Errors\n");
-        for (size_t i = 0; i < pred.size(); i++)
-            fprintf(f, "%s\t%u\t%u\t%.4f\n", X.read[i].c_str(), X.start[i],
-                    (unsigned)X.feat[i][0], pred[i]);
+        write_prologue(f, REG_V2_TYPE, REG_COLUMNS, nullptr);
+        // X rows are grouped by read (gen-x sorts by read, then start); emit one
+        // block per consecutive run of the same read name.
+        string buf; buf.reserve(1 << 22);
+        char tmp[128];
+        size_t i = 0, n = pred.size();
+        while (i < n) {
+            const string& rn = X.read[i];
+            buf += '>'; buf += rn;
+            if (read_len) {
+                auto it = read_len->find(rn);
+                if (it != read_len->end()) {
+                    char t2[64];
+                    snprintf(t2, sizeof t2, "\tlength=%lld", it->second);
+                    buf += t2;
+                }
+            }
+            buf += '\n';
+            while (i < n && X.read[i] == rn) {
+                snprintf(tmp, sizeof tmp, "%u\t%u\t%.4f\n", X.start[i],
+                         (unsigned)X.feat[i][0], pred[i]);
+                buf += tmp;
+                i++;
+            }
+            if (buf.size() > (1 << 22)) { fputs(buf.c_str(), f); buf.clear(); }
+        }
+        fputs(buf.c_str(), f);
         fclose(f);
     }
     string p2 = out_prefix + "predicted_per_read.tsv";
@@ -549,6 +512,75 @@ static void run_step4(const Options& opts, int nthreads) {
     run_step4_from_x(M, X, total_bases, rlen_ptr, nthreads, out_prefix);
 }
 
+// ================= export-tsv: v2 block -> v1 flat =================
+
+// Converts a v2 block file back to the v1 flat schema (Read_Name prepended to
+// every region row). v1 input is passed through unchanged.
+static void run_export_tsv(const string& in_path, const string& out_path) {
+    FILE* f = open_text(in_path);
+    string line;
+    if (!read_line(f, line)) { fprintf(stderr, "[rune] input is empty: %s\n", in_path.c_str()); exit(2); }
+    FILE* fo = out_path.empty() ? stdout : fopen(out_path.c_str(), "w");
+    if (!fo) { fprintf(stderr, "[rune] cannot write %s\n", out_path.c_str()); exit(2); }
+
+    if (line.rfind("##", 0) != 0) {
+        // Already flat (v1): passthrough.
+        fputs(line.c_str(), fo); fputc('\n', fo);
+        while (read_line(f, line)) { fputs(line.c_str(), fo); fputc('\n', fo); }
+        close_text(f, in_path);
+        if (fo != stdout) fclose(fo);
+        return;
+    }
+    string cols;
+    if (!read_line(f, cols) || cols.rfind("## columns: ", 0) != 0) {
+        fprintf(stderr, "[rune] missing '## columns:' line: %s\n", in_path.c_str());
+        exit(2);
+    }
+    bool is_x = (line.rfind("## rune-x", 0) == 0);
+    if (is_x) {
+        // v2 X region rows lack Read_Zero_Ratio (it lives in the block header);
+        // the v1 flat schema needs it as the 4th column, so rebuild it here.
+        fprintf(fo, "%s\n", X_HEADER);
+    } else {
+        fprintf(fo, "Read_Name\t%s\n", cols.c_str() + strlen("## columns: "));
+    }
+    string buf; buf.reserve(1 << 22);
+    string cur, zr;
+    bool have = false;
+    while (read_line(f, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        if (line[0] == '>') {
+            cur = block_header_name(line);
+            have = true;
+            zr.clear();
+            if (is_x) {
+                size_t zpos = line.find("zero_ratio=");
+                if (zpos != string::npos) {
+                    size_t zend = line.find('\t', zpos);
+                    zr = line.substr(zpos + strlen("zero_ratio="),
+                                     zend == string::npos ? string::npos : zend - zpos - strlen("zero_ratio="));
+                } else zr = "0";
+            }
+            continue;
+        }
+        if (!have) continue;
+        if (is_x) {
+            // insert zr after field 2 (Start, Length): find the 2nd tab
+            size_t t1 = line.find('\t');
+            size_t t2 = (t1 == string::npos) ? string::npos : line.find('\t', t1 + 1);
+            if (t2 == string::npos) continue;
+            buf += cur; buf += '\t'; buf += line.substr(0, t2 + 1);
+            buf += zr;  buf += '\t'; buf += line.substr(t2 + 1); buf += '\n';
+        } else {
+            buf += cur; buf += '\t'; buf += line; buf += '\n';
+        }
+        if (buf.size() > (1 << 22)) { fputs(buf.c_str(), fo); buf.clear(); }
+    }
+    fputs(buf.c_str(), fo);
+    close_text(f, in_path);
+    if (fo != stdout) fclose(fo);
+}
+
 // ================= main =================
 
 int main(int argc, char** argv) {
@@ -572,6 +604,10 @@ int main(int argc, char** argv) {
     }
     if (opts.command == Options::Command::Train) {
         run_step3(opts.xFile, opts.yFile, opts.model, opts.train, nthreads);
+        return 0;
+    }
+    if (opts.command == Options::Command::ExportTsv) {
+        run_export_tsv(opts.reads, opts.output);
         return 0;
     }
     run_step4(opts, nthreads);

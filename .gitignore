@@ -68,3 +68,24 @@ Testing/
 
 # local editor / assistant config
 .codebuddy/
+.workbuddy/
+
+# Python
+*/__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# rune model / data artifacts
+*.pkl
+*.rune
+rf_model.txt
+rd_k*.tsv
+aln.bam
+aln.bam.*
+*.rune-x
+*.rune-y
+predicted_regions.tsv
+predicted_per_read.tsv
+predicted_report.txt

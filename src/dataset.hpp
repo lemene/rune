@@ -15,18 +15,10 @@
 #include <unordered_map>
 #include <vector>
 
+#include "format.hpp"
 #include "kmer.hpp"
 #include "options.hpp"
 #include "sequence.hpp"
-
-static const char* X_HEADER =
-    "Read_Name\tStart\tLength\tRead_Zero_Ratio\tBoundary_Cov_Ratio\tRegion_Rel_Cov\tThreshold_Rel_Pos";
-
-struct XRow {
-    std::string read;
-    uint32_t start = 0, m = 0;
-    float zero_ratio = 0, boundary_ratio = 0, region_rel = 0, thr_rel = 0;
-};
 
 // Builds the feature matrix X from reads and a k-mer count table.
 class FeatureBuilder {
@@ -41,11 +33,24 @@ public:
         int nthreads = opts_.threads;
 
         long long cov;
-        if (p.global_cov > 0) cov = p.global_cov;
-        else {
-            fprintf(stderr, "[rune] gen-x: estimating coverage...\n");
-            cov = estimate_median_cov(reads_path, table, codec, p.k);
-            fprintf(stderr, "[rune] estimated coverage d = %lld\n", cov);
+        long long peak = -1;
+        const char* t_src;
+        if (p.global_cov > 0) {
+            cov = p.global_cov;
+            t_src = "manual";
+        } else {
+            fprintf(stderr, "[rune] gen-x: auto threshold from kmer count histogram...\n");
+            peak = estimate_peak_cov(table);
+            if (peak >= 0) {
+                t_src = "peak";
+                cov = peak;
+                fprintf(stderr, "[rune] coverage peak c* = %lld (first significant histogram peak)\n", peak);
+            } else {
+                t_src = "median";
+                fprintf(stderr, "[rune] no significant peak, falling back to median window count\n");
+                cov = estimate_median_cov(reads_path, table, codec, p.k);
+                fprintf(stderr, "[rune] estimated coverage d = %lld\n", cov);
+            }
             if (cov < 5) fprintf(stderr, "[rune] warning: coverage too low, threshold unreliable\n");
         }
         int T = std::max(2, (int)std::floor(cov * p.t_ratio));
@@ -92,32 +97,41 @@ public:
         });
 
         if (samples) { *samples = std::move(all); return; }
-        if (!out_path.empty()) {
-            FILE* fo = fopen(out_path.c_str(), "w");
-            if (!fo) { fprintf(stderr, "[rune] cannot write %s\n", out_path.c_str()); exit(2); }
-            fprintf(fo, "%s\n", X_HEADER);
-            std::string buf; buf.reserve(1 << 22);
-            char tmp[256];
-            for (auto& r : all) {
-                buf += r.read; buf += '\t';
-                snprintf(tmp, sizeof tmp, "%u\t%u\t%.4f\t%.4f\t%.4f\t%.4f\n",
-                         r.start, r.m, r.zero_ratio, r.boundary_ratio, r.region_rel, r.thr_rel);
+        FILE* fo = out_path.empty() ? stdout : fopen(out_path.c_str(), "w");
+        if (!fo) { fprintf(stderr, "[rune] cannot write %s\n", out_path.c_str()); exit(2); }
+        char pbuf[224];
+        if (peak >= 0)
+            snprintf(pbuf, sizeof pbuf, "k=%d d=%lld T=%d t_src=%s peak=%lld strong_cov=%d max_gap=%d min_len=%lld",
+                     p.k, cov, T, t_src, peak, strong_cov, p.max_gap, p.min_len);
+        else
+            snprintf(pbuf, sizeof pbuf, "k=%d d=%lld T=%d t_src=%s strong_cov=%d max_gap=%d min_len=%lld",
+                     p.k, cov, T, t_src, strong_cov, p.max_gap, p.min_len);
+        write_prologue(fo, X_V2_TYPE, X_COLUMNS, pbuf);
+        // v2 block output: rows are already sorted by (read, start); each read
+        // becomes one block with a length= attribute in the header.
+        std::string buf; buf.reserve(1 << 22);
+        char tmp[256];
+        size_t i = 0, n = all.size();
+        while (i < n) {
+            const std::string& rn = all[i].read;
+            buf += '>'; buf += rn;
+            // read-level attributes live in the header; zero_ratio is per read,
+            // identical across all rows of the block (taken from the first row)
+            snprintf(tmp, sizeof tmp, "\tlength=%u\tzero_ratio=%.4f\n",
+                     all[i].read_len, all[i].zero_ratio);
+            buf += tmp;
+            while (i < n && all[i].read == rn) {
+                snprintf(tmp, sizeof tmp, "%u\t%u\t%.4f\t%.4f\t%.4f\n",
+                         all[i].start, all[i].m, all[i].boundary_ratio,
+                         all[i].region_rel, all[i].thr_rel);
                 buf += tmp;
-                if (buf.size() > (1 << 22)) { fputs(buf.c_str(), fo); buf.clear(); }
+                i++;
             }
-            fputs(buf.c_str(), fo);
-            fclose(fo);
-            fprintf(stderr, "[rune] gen-x done -> %s\n", out_path.c_str());
-        } else {
-            fprintf(stdout, "%s\n", X_HEADER);
-            char tmp[256];
-            for (auto& r : all) {
-                fputs(r.read.c_str(), stdout); fputc('\t', stdout);
-                snprintf(tmp, sizeof tmp, "%u\t%u\t%.4f\t%.4f\t%.4f\t%.4f\n",
-                         r.start, r.m, r.zero_ratio, r.boundary_ratio, r.region_rel, r.thr_rel);
-                fputs(tmp, stdout);
-            }
+            if (buf.size() > (1 << 22)) { fputs(buf.c_str(), fo); buf.clear(); }
         }
+        fputs(buf.c_str(), fo);
+        if (fo != stdout) fclose(fo);
+        fprintf(stderr, "[rune] gen-x done -> %s\n", out_path.empty() ? "stdout" : out_path.c_str());
     }
 
 private:
@@ -182,6 +196,7 @@ private:
 
             XRow r;
             r.read = name;
+            r.read_len = (uint32_t)L;
             r.start = (uint32_t)s;
             r.m = (uint32_t)m;
             r.zero_ratio = (float)zero_ratio;
@@ -208,24 +223,16 @@ public:
 
         std::unordered_map<std::string, std::vector<Region2>> regions;
         {
-            FILE* f = open_text(x_path);
-            std::string line;
-            bool first = true;
-            while (read_line(f, line)) {
-                if (first) { first = false; if (!line.empty() && !isdigit(line[0])) continue; }
-                size_t t1 = line.find('\t'), t2 = line.find('\t', t1 + 1);
-                if (t1 == std::string::npos || t2 == std::string::npos) continue;
-                std::string rn = line.substr(0, t1);
-                long long s = atoll(line.c_str() + t1 + 1);
-                long long m = atoll(line.c_str() + t2 + 1);
-                regions[rn].push_back({(uint32_t)s, (uint32_t)(s + m + k - 1)});
-            }
-            close_text(f, x_path);
+            XInput xin = read_x_file(x_path);   // v1 or v2
+            for (auto& r : xin.rows)
+                regions[r.read].push_back({r.start, (uint32_t)(r.start + r.m + k - 1)});
             fprintf(stderr, "[rune] X regions: %zu reads\n", regions.size());
         }
         auto fai = load_fai(fa_path);
 
-        fprintf(stdout, "Read_Name\tRegion_Start\tRegion_End\tMismatch\tInsertion\tDeletion\tCovered\n");
+        char pbuf[64];
+        snprintf(pbuf, sizeof pbuf, "k=%d", k);
+        write_prologue(stdout, Y_V2_TYPE, Y_COLUMNS, pbuf);
         FILE* f = open_text(sam_path);
         // Producer-consumer: the main thread reads SAM lines into a bounded queue;
         // workers pop and process. A tid-stride filter on a shared reader is WRONG
@@ -236,12 +243,12 @@ public:
         bool producer_done = false;
         GenYStats st;
         std::mutex out_mtx;
-        std::string out_buf; out_buf.reserve(1 << 22);
+        std::vector<YRow> all_rows;
 
         std::vector<std::thread> ths;
         for (int t = 0; t < nthreads; t++)
             ths.emplace_back([&]() {
-                sam_worker(fa_path, regions, fai, st, q_mtx, q_cv, q, producer_done, out_mtx, out_buf);
+                sam_worker(fa_path, regions, fai, st, q_mtx, q_cv, q, producer_done, out_mtx, all_rows);
             });
         std::string line;
         while (read_line(f, line)) {
@@ -259,7 +266,32 @@ public:
         }
         q_cv.notify_all();
         for (auto& th : ths) th.join();
-        fputs(out_buf.c_str(), stdout);
+
+        // v2 block output: sort by (read, region start), then emit one block per
+        // X read; reads whose alignments yielded no rows get an explicit empty
+        // block ("no usable regions"), keeping the label file complete.
+        std::sort(all_rows.begin(), all_rows.end(), [](const YRow& a, const YRow& b) {
+            if (a.read != b.read) return a.read < b.read;
+            return a.s < b.s;
+        });
+        std::vector<std::string> xreads; xreads.reserve(regions.size());
+        for (auto& kv : regions) xreads.push_back(kv.first);
+        std::sort(xreads.begin(), xreads.end());
+        std::string buf; buf.reserve(1 << 22);
+        size_t ri = 0, nn = all_rows.size();
+        char tmp[192];
+        for (const std::string& rn : xreads) {
+            buf += '>'; buf += rn; buf += '\n';
+            while (ri < nn && all_rows[ri].read == rn) {
+                snprintf(tmp, sizeof tmp, "%u\t%u\t%lld\t%lld\t%lld\t%d\n",
+                         all_rows[ri].s, all_rows[ri].e, all_rows[ri].mm,
+                         all_rows[ri].ins, all_rows[ri].del, all_rows[ri].covered);
+                buf += tmp;
+                ri++;
+            }
+            if (buf.size() > (1 << 22)) { fputs(buf.c_str(), stdout); buf.clear(); }
+        }
+        fputs(buf.c_str(), stdout);
         fprintf(stderr,
                 "[rune] gen-y diagnostics: SAM lines=%lld (headers=%lld) records=%lld\n"
                 "[rune]   skipped: unmapped=%lld secondary/supp=%lld no-such-read-in-X=%lld no-ref-entry=%lld malformed=%lld\n"
@@ -370,12 +402,12 @@ private:
                            GenYStats& st,
                            std::mutex& q_mtx, std::condition_variable& q_cv,
                            std::deque<std::string>& q, bool& producer_done,
-                           std::mutex& mtx, std::string& out_buf)
+                           std::mutex& mtx, std::vector<YRow>& out_rows)
     {
         FILE* fa = fopen(fa_path.c_str(), "rb");   // per-thread handle avoids seek races
         if (!fa) { fprintf(stderr, "[rune] cannot open reference %s\n", fa_path.c_str()); exit(2); }
         std::string line;
-        std::string local; local.reserve(1 << 20);
+        std::vector<YRow> local; local.reserve(1024);
         while (true) {
             {
                 std::unique_lock<std::mutex> lk(q_mtx);
@@ -455,19 +487,25 @@ private:
                 int covered = (qs >= aln_start && qe <= aln_end) ? 1 : 0;
                 // Output ORIGINAL X coordinates so train can join on
                 // (Read_Name, Start); the strand-adjusted window is internal only.
-                char tmp[192];
-                snprintf(tmp, sizeof tmp, "%s\t%u\t%u\t%lld\t%lld\t%lld\t%d\n",
-                         qname.c_str(), rg.s, rg.e, mm, ins, del, covered);
-                local += tmp;
-                if (local.size() > (1 << 20)) {
+                YRow r;
+                r.read = qname;
+                r.s = rg.s;
+                r.e = rg.e;
+                r.mm = mm;
+                r.ins = ins;
+                r.del = del;
+                r.covered = covered;
+                local.push_back(std::move(r));
+                if (local.size() >= 4096) {
                     std::lock_guard<std::mutex> lk(mtx);
-                    out_buf += local; local.clear();
+                    out_rows.insert(out_rows.end(), local.begin(), local.end());
+                    local.clear();
                 }
             }
         }
         {
             std::lock_guard<std::mutex> lk(mtx);
-            out_buf += local;
+            out_rows.insert(out_rows.end(), local.begin(), local.end());
         }
         fclose(fa);
     }
